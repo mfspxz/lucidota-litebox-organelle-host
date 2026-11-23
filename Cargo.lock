@@ -633,6 +633,7 @@ dependencies = [
  "object",
  "once_cell",
  "ringbuf",
+ "spin",
  "syscalls",
  "thiserror",
  "zerocopy",
