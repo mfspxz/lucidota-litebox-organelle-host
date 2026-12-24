@@ -118,14 +118,68 @@ impl Receipt {
         hex(&Sha256::digest(canon.as_bytes()))
     }
 
-    /// Fill receipt_digest from digest(). Call once, after construction.
-    pub fn seal(&mut self) {
-        self.receipt_digest = self.digest();
+    /// Census honesty (wave-2 row 69): telemetry_status and the census
+    /// fields must agree. "observed" requires every census field Some
+    /// (measured, possibly empty/zero — that is a measurement);
+    /// "unavailable: <reason>" requires a non-empty reason and every
+    /// census field None. Anything else is a receipt claiming a census
+    /// it did not take, or hiding one it did.
+    pub fn validate_census(&self) -> Result<(), String> {
+        let fields: [(&str, bool); 5] = [
+            ("syscalls_allowed", self.syscalls_allowed.is_some()),
+            ("syscalls_denied", self.syscalls_denied.is_some()),
+            ("syscall_total", self.syscall_total.is_some()),
+            ("files_read", self.files_read.is_some()),
+            ("files_written", self.files_written.is_some()),
+        ];
+        if self.telemetry_status == "observed" {
+            let missing: Vec<&str> = fields.iter().filter(|(_, some)| !some).map(|(n, _)| *n).collect();
+            if missing.is_empty() {
+                Ok(())
+            } else {
+                Err(format!(
+                    "telemetry_status=observed but census fields are None: {}",
+                    missing.join(", ")
+                ))
+            }
+        } else if let Some(reason) = self.telemetry_status.strip_prefix("unavailable:") {
+            if reason.trim().is_empty() {
+                return Err("telemetry unavailable without a reason".into());
+            }
+            let present: Vec<&str> = fields.iter().filter(|(_, some)| *some).map(|(n, _)| *n).collect();
+            if present.is_empty() {
+                Ok(())
+            } else {
+                Err(format!(
+                    "telemetry unavailable ({}) but census fields are Some: {}",
+                    reason.trim(),
+                    present.join(", ")
+                ))
+            }
+        } else {
+            Err(format!(
+                "unrecognized telemetry_status {:?} (want observed | unavailable: <reason>)",
+                self.telemetry_status
+            ))
+        }
     }
 
-    /// Verify a sealed receipt: recompute and compare.
+    /// Fill receipt_digest from digest(). Call once, after construction.
+    /// Panics on a census-inconsistent receipt — sealing one would mint
+    /// a dishonest receipt; use try_seal to handle it as an error.
+    pub fn seal(&mut self) {
+        self.try_seal().expect("refusing to seal census-inconsistent receipt");
+    }
+
+    pub fn try_seal(&mut self) -> Result<(), String> {
+        self.validate_census()?;
+        self.receipt_digest = self.digest();
+        Ok(())
+    }
+
+    /// Verify a sealed receipt: census consistency + digest recompute.
     pub fn verify_digest(&self) -> bool {
-        self.receipt_digest == self.digest()
+        self.validate_census().is_ok() && self.receipt_digest == self.digest()
     }
 }
 
@@ -230,6 +284,39 @@ mod tests {
                 "tamper went undetected"
             );
         }
+    }
+
+    #[test]
+    fn census_observed_with_none_fields_fails() {
+        // Negative control (row 69): claiming a census with None fields.
+        let mut r = dummy_receipt();
+        r.telemetry_status = "observed".to_string();
+        assert!(r.validate_census().is_err());
+        assert!(r.try_seal().is_err());
+        assert!(!r.verify_digest());
+    }
+
+    #[test]
+    fn census_unavailable_with_some_fields_fails() {
+        let mut r = dummy_receipt();
+        r.syscall_total = Some(0); // zero masquerading as measurement
+        assert!(r.validate_census().is_err());
+    }
+
+    #[test]
+    fn census_unavailable_needs_reason_and_observed_measured_passes() {
+        let mut r = dummy_receipt();
+        r.telemetry_status = "unavailable:".to_string();
+        assert!(r.validate_census().is_err());
+        r.telemetry_status = "observed".to_string();
+        r.syscalls_allowed = Some(vec!["read".into()]);
+        r.syscalls_denied = Some(vec![]);
+        r.syscall_total = Some(1);
+        r.files_read = Some(vec![]);
+        r.files_written = Some(vec![]);
+        assert!(r.validate_census().is_ok());
+        r.seal();
+        assert!(r.verify_digest());
     }
 
     #[test]
