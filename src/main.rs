@@ -29,8 +29,64 @@ fn main() {
     }
 }
 
+fn cmd_call(args: &[String]) -> Result<()> {
+    let mut op: Option<String> = None;
+    let mut input: Option<String> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--op" if i + 1 < args.len() => {
+                op = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--input" if i + 1 < args.len() => {
+                input = Some(args[i + 1].clone());
+                i += 2;
+            }
+            other => bail!("call: unknown argument {other} (want --op OP --input JSON)"),
+        }
+    }
+    let (Some(op), Some(input)) = (op, input) else {
+        bail!("usage: litebox-organelle-host call --op OP --input JSON");
+    };
+    let input: serde_json::Value =
+        serde_json::from_str(&input).context("call: --input is not JSON")?;
+    let resp = litebox_organelle_host::command::dispatch(&op, &input);
+    println!("{}", serde_json::to_string(&resp).expect("response serializes"));
+    if resp["ok"] == serde_json::json!(true) {
+        Ok(())
+    } else {
+        std::process::exit(1);
+    }
+}
+
+fn cmd_serve() -> Result<()> {
+    use std::io::{BufRead, Write};
+    let stdin = std::io::stdin();
+    let mut out = std::io::stdout().lock();
+    for line in stdin.lock().lines() {
+        let Ok(line) = line else { break };
+        if line.trim().is_empty() {
+            continue;
+        }
+        let resp = litebox_organelle_host::command::dispatch_line(&line);
+        let _ = writeln!(out, "{}", serde_json::to_string(&resp).expect("response serializes"));
+        let _ = out.flush();
+    }
+    Ok(())
+}
+
 fn real_main() -> Result<()> {
     let args: Vec<String> = std::env::args().collect();
+    // Composition-root transports (night lane K, rows 68/70):
+    // `call --op OP --input JSON` (argv) and `serve` (stdin JSONL),
+    // both landing on the library dispatch beside `run`.
+    if args.get(1).map(String::as_str) == Some("call") {
+        return cmd_call(&args[2..]);
+    }
+    if args.get(1).map(String::as_str) == Some("serve") {
+        return cmd_serve();
+    }
     // Usage: run --manifest <manifest.json> [--trusted-key <hex-ed25519-pub>]
     if args.len() < 4 || args.len() > 6 || args[1] != "run" || args[2] != "--manifest" {
         bail!(

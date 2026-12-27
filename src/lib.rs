@@ -6,6 +6,7 @@
 //! trait impl (`organelle_impl`) and the integration tests can link against
 //! them without refactoring `main.rs`.
 
+pub mod command;
 pub mod guest;
 pub mod manifest;
 pub mod organelle_impl;
