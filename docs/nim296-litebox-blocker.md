@@ -17,3 +17,10 @@ litebox_shim_linux (or pin a compiling litebox revision), then run
 `cargo test --offline -j1 --test nim296_rows66_71` in
 litebox-organelle-host and flip these four rows to integrated with the
 result. Until then: integrated-blocker-receipt, NOT proven.
+
+## RESOLVED 2026-12-27 (night lane C)
+Fixed in litebox `076f56d`: `do_open`/`do_open_impl` path is `&str`
+(fs::Resolver::open takes &str); dropped dangling `path::Arg`/`as_rust_str`.
+`cargo test --offline -j2 --test nim296_rows66_71`: 8 passed.
+`cargo test --offline -j2 --lib`: 21 passed. Rows 66/67/69/71 C1+C2 flipped
+integrated-blocker-receipt -> integrated in nim-2000 integration-ledger.csv.
