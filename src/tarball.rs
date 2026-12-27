@@ -49,13 +49,18 @@ const LIB_SEARCH_DIRS: &[&str] = &[
 ];
 
 fn resolve_soname(soname: &str) -> Result<PathBuf> {
-    // Absolute DT_NEEDED is unusual but legal: use as-is if it exists.
+    // Absolute DT_NEEDED is unusual but legal; still confine it to the
+    // fixed search dirs — a hostile ELF must not pull arbitrary host files
+    // (e.g. /etc/passwd) into the guest tar via an absolute soname.
     if soname.starts_with('/') {
         let p = PathBuf::from(soname);
-        if p.is_file() {
+        let in_fixed_dir = LIB_SEARCH_DIRS
+            .iter()
+            .any(|d| p.parent() == Some(Path::new(d)));
+        if in_fixed_dir && p.is_file() {
             return Ok(p);
         }
-        bail!("absolute DT_NEEDED not found: {soname}");
+        bail!("absolute DT_NEEDED outside fixed search dirs refused: {soname}");
     }
     // Refuse path traversal in sonames (fail closed).
     if soname.contains('/') || soname.contains('\0') {
@@ -94,7 +99,9 @@ fn parse_elf_dynamic(data: &[u8]) -> Result<(Option<String>, Vec<String>)> {
     let mut dyn_off: Option<u64> = None;
     let mut loads: Vec<(u64, u64, u64)> = Vec::new(); // (vaddr, filesz, offset)
     for i in 0..e_phnum {
-        let off = e_phoff as usize + i * e_phentsize;
+        let off = (e_phoff as usize)
+            .checked_add(i.checked_mul(e_phentsize).context("ELF phdr offset overflow")?)
+            .context("ELF phdr offset overflow")?;
         let p_type = read_u32(data, off)?;
         let p_offset = read_u64(data, off + 8)?;
         let p_vaddr = read_u64(data, off + 16)?;
@@ -126,8 +133,8 @@ fn parse_elf_dynamic(data: &[u8]) -> Result<(Option<String>, Vec<String>)> {
                 5 => strtab_vaddr = Some(d_val), // DT_STRTAB
                 _ => {}
             }
-            off += 16;
-            if off + 16 > data.len() {
+            off = off.checked_add(16).context("ELF dynamic offset overflow")?;
+            if off.checked_add(16).is_none_or(|end| end > data.len()) {
                 bail!("dynamic section runs past end of file");
             }
         }
@@ -135,29 +142,33 @@ fn parse_elf_dynamic(data: &[u8]) -> Result<(Option<String>, Vec<String>)> {
         // Map the strtab vaddr back to a file offset via PT_LOAD segments.
         let mut strtab_off: Option<u64> = None;
         for (vaddr, filesz, poff) in &loads {
-            if stv >= *vaddr && stv < *vaddr + *filesz {
+            if stv >= *vaddr && vaddr.checked_add(*filesz).is_some_and(|end| stv < end) {
                 strtab_off = Some(stv - *vaddr + *poff);
                 break;
             }
         }
         let sto = strtab_off.context("DT_STRTAB vaddr not covered by any PT_LOAD")?;
         for noff in needed_offs {
-            needed.push(read_cstr(data, sto + noff, u64::MAX)?);
+            let noff_abs = sto.checked_add(noff).context("DT_NEEDED offset overflow")?;
+            needed.push(read_cstr(data, noff_abs, u64::MAX)?);
         }
     }
     Ok((interp, needed))
 }
 
 fn read_u16(d: &[u8], off: usize) -> Result<u16> {
-    let b: [u8; 2] = d.get(off..off + 2).context("ELF read past end")?.try_into().unwrap();
+    let end = off.checked_add(2).context("ELF read overflow")?;
+    let b: [u8; 2] = d.get(off..end).context("ELF read past end")?.try_into().unwrap();
     Ok(u16::from_le_bytes(b))
 }
 fn read_u32(d: &[u8], off: usize) -> Result<u32> {
-    let b: [u8; 4] = d.get(off..off + 4).context("ELF read past end")?.try_into().unwrap();
+    let end = off.checked_add(4).context("ELF read overflow")?;
+    let b: [u8; 4] = d.get(off..end).context("ELF read past end")?.try_into().unwrap();
     Ok(u32::from_le_bytes(b))
 }
 fn read_u64(d: &[u8], off: usize) -> Result<u64> {
-    let b: [u8; 8] = d.get(off..off + 8).context("ELF read past end")?.try_into().unwrap();
+    let end = off.checked_add(8).context("ELF read overflow")?;
+    let b: [u8; 8] = d.get(off..end).context("ELF read past end")?.try_into().unwrap();
     Ok(u64::from_le_bytes(b))
 }
 fn read_i64(d: &[u8], off: usize) -> Result<i64> {
@@ -166,7 +177,8 @@ fn read_i64(d: &[u8], off: usize) -> Result<i64> {
 fn read_cstr(d: &[u8], off: u64, max: u64) -> Result<String> {
     let off = off as usize;
     let max = max.min((d.len().saturating_sub(off)) as u64) as usize;
-    let slice = d.get(off..off + max).context("ELF string read past end")?;
+    let end_off = off.checked_add(max).context("ELF string read overflow")?;
+    let slice = d.get(off..end_off).context("ELF string read past end")?;
     let end = slice.iter().position(|&b| b == 0).context("unterminated ELF string")?;
     String::from_utf8(slice[..end].to_vec()).context("non-UTF8 ELF string")
 }
@@ -437,5 +449,16 @@ mod tests {
     fn traversal_soname_refused() {
         assert!(resolve_soname("../../etc/evil.so").is_err());
         assert!(resolve_soname("libc.so.6").is_ok());
+        // Absolute soname outside fixed dirs refused even if the file exists.
+        assert!(resolve_soname("/etc/passwd").is_err());
+        // Hostile e_phoff near u64::MAX: error, never overflow panic.
+        let mut elf = vec![0u8; 64];
+        elf[0..4].copy_from_slice(b"\x7fELF");
+        elf[4] = 2;
+        elf[5] = 1;
+        elf[0x20..0x28].copy_from_slice(&(u64::MAX - 8).to_le_bytes());
+        elf[0x36..0x38].copy_from_slice(&56u16.to_le_bytes());
+        elf[0x38..0x3A].copy_from_slice(&2u16.to_le_bytes());
+        assert!(elf_deps(&elf).is_err());
     }
 }

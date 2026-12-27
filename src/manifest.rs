@@ -211,10 +211,10 @@ impl Manifest {
                     .as_ref()
                     .context("strict mode (--trusted-key): manifest has no auth block; rejected")?;
                 let now = unix_now()?;
-                if now + CLOCK_SKEW_SECS < auth.issued_at {
+                if now.saturating_add(CLOCK_SKEW_SECS) < auth.issued_at {
                     bail!("grant not yet valid (issued_at in the future)");
                 }
-                if now > auth.expires_at + CLOCK_SKEW_SECS {
+                if now > auth.expires_at.saturating_add(CLOCK_SKEW_SECS) {
                     bail!("grant expired");
                 }
                 if auth.issued_at > auth.expires_at {
@@ -277,10 +277,14 @@ fn hex_decode(s: &str) -> Result<Vec<u8>> {
     if s.len() % 2 != 0 {
         bail!("hex string has odd length");
     }
-    (0..s.len())
-        .step_by(2)
-        .map(|i| {
-            u8::from_str_radix(&s[i..i + 2], 16).context("invalid hex character")
+    // Byte-wise: slicing &s[i..i+2] panics on non-ASCII input whose byte
+    // length is even but whose char boundaries are not (attacker-controlled
+    // signature/trusted-key hex must error, never panic).
+    s.as_bytes()
+        .chunks_exact(2)
+        .map(|pair| {
+            let txt = std::str::from_utf8(pair).context("invalid hex character")?;
+            u8::from_str_radix(txt, 16).context("invalid hex character")
         })
         .collect()
 }
@@ -418,6 +422,19 @@ mod tests {
         assert_eq!(out.status, AuthStatus::UnverifiedLocal);
         assert!(out.receipt_authority.starts_with("UNVERIFIED"));
         assert!(out.receipt_authority.contains("claimed-authority"));
+    }
+
+    #[test]
+    fn auth_malformed_hex_and_max_expiry_error_not_panic() {
+        // Non-ASCII, even byte length: previously panicked on &s[i..i+2].
+        assert!(hex_decode("\u{20ac}x").is_err());
+        assert!(hex_decode("zz").is_err());
+        // expires_at = u64::MAX: previously overflow-panicked (debug) on
+        // expires_at + CLOCK_SKEW_SECS before signature verification.
+        let (sk, pk) = test_keypair();
+        let mut m = base_manifest();
+        sign_manifest(&sk, &mut m, 0, u64::MAX);
+        assert_eq!(m.authenticate(Some(&pk)).unwrap().status, AuthStatus::Verified);
     }
 
     #[test]
