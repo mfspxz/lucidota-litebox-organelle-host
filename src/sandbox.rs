@@ -638,89 +638,86 @@ fn drop_capabilities() -> Result<()> {
 /// RLIMIT_NPROC (set in apply_rlimits) bounds tasks even when cloning is
 /// allowed. Namespace-creating clone flags need no seccomp arg-check: the
 /// child holds zero capabilities, so the kernel refuses them with EPERM.
+/// One allowlisted syscall: number plus optional arg check
+/// (arg index, required value). Single source for both the BPF
+/// filter below and `seccomp.describe` (command root, row 67) —
+/// the description can never drift from what is installed.
+pub struct SeccompRuleSpec {
+    pub nr: i64,
+    pub arg_check: Option<(u8, u64)>,
+}
+
+pub fn seccomp_policy(allow_clone: bool) -> Vec<SeccompRuleSpec> {
+    // Mirrors the LiteBox platform's proven allowlist, plus `openat`
+    // (RDONLY) for Rust std. Everything else -> KillProcess.
+    let plain = [
+        libc::SYS_read, libc::SYS_write, libc::SYS_poll, libc::SYS_mmap,
+        libc::SYS_mprotect, libc::SYS_munmap, libc::SYS_mremap,
+        libc::SYS_rt_sigreturn, libc::SYS_sigaltstack, libc::SYS_tgkill,
+        libc::SYS_timer_create, libc::SYS_timer_settime, libc::SYS_timer_delete,
+        libc::SYS_rt_sigaction, libc::SYS_rt_sigprocmask, libc::SYS_exit,
+        libc::SYS_exit_group, libc::SYS_futex, libc::SYS_getrandom,
+        libc::SYS_rseq, libc::SYS_set_robust_list, libc::SYS_get_robust_list,
+        libc::SYS_sched_getaffinity, libc::SYS_gettid, libc::SYS_madvise,
+        libc::SYS_brk, libc::SYS_getpid,
+        libc::SYS_close,
+        // Needed for the child to read its own maps / do basic introspection.
+        libc::SYS_newfstatat, libc::SYS_fstat,
+        // prctl: needed by seccompiler::apply_filter_all_threads (the inner
+        // LiteBox filter uses TSYNC). Safe: seccomp filters can only be made
+        // more restrictive, never removed; namespaces/caps already confine.
+        libc::SYS_prctl,
+        // seccomp: the inner LiteBox filter installs itself via the seccomp
+        // syscall. Safe: can only ADD filters (more restrictive), never remove.
+        libc::SYS_seccomp,
+    ];
+    let mut rules: Vec<SeccompRuleSpec> = plain
+        .iter()
+        .map(|nr| SeccompRuleSpec { nr: *nr, arg_check: None })
+        .collect();
+    // open/openat: read-only only (arg-checked). The mount namespace
+    // is the actual access control; this just reduces syscall surface.
+    rules.push(SeccompRuleSpec {
+        nr: libc::SYS_open,
+        arg_check: Some((1, libc::O_RDONLY as u64)),
+    });
+    rules.push(SeccompRuleSpec {
+        nr: libc::SYS_openat,
+        arg_check: Some((2, libc::O_RDONLY as u64)),
+    });
+    if allow_clone {
+        // Governor-authorized threaded guests: cloning permitted, still
+        // bounded by RLIMIT_NPROC. Namespace-creating flags are refused by
+        // the kernel (zero capabilities -> EPERM), so no arg checks needed.
+        rules.push(SeccompRuleSpec { nr: libc::SYS_clone, arg_check: None });
+        rules.push(SeccompRuleSpec { nr: libc::SYS_clone3, arg_check: None });
+    }
+    // Note: clone/clone3 are ABSENT by default -> KillProcess. A PID
+    // namespace limits visibility, not host resources; denial is the quota.
+    rules
+}
+
 pub fn apply_seccomp_filter(allow_clone: bool) -> Result<()> {
     use seccompiler::{
         BpfProgram, SeccompAction, SeccompCmpArgLen, SeccompCmpOp, SeccompCondition,
         SeccompFilter, SeccompRule,
     };
-
-    // Mirrors the LiteBox platform's proven allowlist, plus `openat`
-    // (RDONLY) for Rust std. Everything else -> KillProcess.
-    let mut rules: Vec<(i64, Vec<SeccompRule>)> = vec![
-        (libc::SYS_read, vec![]),
-        (libc::SYS_write, vec![]),
-        (libc::SYS_poll, vec![]),
-        (libc::SYS_mmap, vec![]),
-        (libc::SYS_mprotect, vec![]),
-        (libc::SYS_munmap, vec![]),
-        (libc::SYS_mremap, vec![]),
-        (libc::SYS_rt_sigreturn, vec![]),
-        (libc::SYS_sigaltstack, vec![]),
-        (libc::SYS_tgkill, vec![]),
-        (libc::SYS_timer_create, vec![]),
-        (libc::SYS_timer_settime, vec![]),
-        (libc::SYS_timer_delete, vec![]),
-        (libc::SYS_rt_sigaction, vec![]),
-        (libc::SYS_rt_sigprocmask, vec![]),
-        (libc::SYS_exit, vec![]),
-        (libc::SYS_exit_group, vec![]),
-        (libc::SYS_futex, vec![]),
-        (libc::SYS_getrandom, vec![]),
-        (libc::SYS_rseq, vec![]),
-        (libc::SYS_set_robust_list, vec![]),
-        (libc::SYS_get_robust_list, vec![]),
-        (libc::SYS_sched_getaffinity, vec![]),
-        (libc::SYS_gettid, vec![]),
-        (libc::SYS_madvise, vec![]),
-        (libc::SYS_brk, vec![]),
-        (libc::SYS_getpid, vec![]),
-        // open/openat: read-only only (arg-checked). The mount namespace
-        // is the actual access control; this just reduces syscall surface.
-        (
-            libc::SYS_open,
-            vec![SeccompRule::new(vec![SeccompCondition::new(
-                1,
+    let mut rule_map: std::collections::BTreeMap<i64, Vec<SeccompRule>> =
+        std::collections::BTreeMap::new();
+    for spec in seccomp_policy(allow_clone) {
+        let rules = match spec.arg_check {
+            Some((arg, value)) => vec![SeccompRule::new(vec![SeccompCondition::new(
+                arg,
                 SeccompCmpArgLen::Dword,
                 SeccompCmpOp::Eq,
-                libc::O_RDONLY as u64,
+                value,
             )
             .unwrap()])
             .unwrap()],
-        ),
-        (
-            libc::SYS_openat,
-            vec![SeccompRule::new(vec![SeccompCondition::new(
-                2,
-                SeccompCmpArgLen::Dword,
-                SeccompCmpOp::Eq,
-                libc::O_RDONLY as u64,
-            )
-            .unwrap()])
-            .unwrap()],
-        ),
-        (libc::SYS_close, vec![]),
-        // Needed for the child to read its own maps / do basic introspection.
-        (libc::SYS_newfstatat, vec![]),
-        (libc::SYS_fstat, vec![]),
-        // prctl: needed by seccompiler::apply_filter_all_threads (the inner
-        // LiteBox filter uses TSYNC). Safe: seccomp filters can only be made
-        // more restrictive, never removed; namespaces/caps already confine.
-        (libc::SYS_prctl, vec![]),
-        // seccomp: the inner LiteBox filter installs itself via the seccomp
-        // syscall. Safe: can only ADD filters (more restrictive), never remove.
-        (libc::SYS_seccomp, vec![]),
-    ];
-    if allow_clone {
-        // Governor-authorized threaded guests: cloning permitted, still
-        // bounded by RLIMIT_NPROC. Namespace-creating flags are refused by
-        // the kernel (zero capabilities -> EPERM), so no arg checks needed.
-        rules.push((libc::SYS_clone, vec![]));
-        rules.push((libc::SYS_clone3, vec![]));
+            None => vec![],
+        };
+        rule_map.insert(spec.nr, rules);
     }
-    // Note: clone/clone3 are ABSENT by default -> KillProcess. A PID
-    // namespace limits visibility, not host resources; denial is the quota.
-    let rule_map: std::collections::BTreeMap<i64, Vec<SeccompRule>> =
-        rules.into_iter().collect();
     let filter = SeccompFilter::new(
         rule_map,
         SeccompAction::KillProcess,

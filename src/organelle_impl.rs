@@ -36,7 +36,7 @@ fn receipt_policy() -> ReceiptPolicy {
     }
 }
 
-fn litebox_host_manifest() -> OrganelleManifest {
+pub fn litebox_host_manifest() -> OrganelleManifest {
     OrganelleManifest {
         schema_version: MANIFEST_SCHEMA_VERSION.to_string(),
         name: "litebox-host".to_string(),

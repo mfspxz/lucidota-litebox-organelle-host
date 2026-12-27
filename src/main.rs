@@ -230,14 +230,14 @@ fn real_main() -> Result<()> {
     let (syscalls_allowed, syscalls_denied, syscall_total) = match &telemetry_unavailable {
         Some(_) => (None, None, None),
         None => {
-            let (a, d, t) = summarize_syscalls(&telem);
+            let (a, d, t) = receipt::summarize_syscalls(&telem);
             (Some(a), Some(d), Some(t))
         }
     };
     let (files_read, files_written) = match &telemetry_unavailable {
         Some(_) => (None, None),
         None => {
-            let (r, w) = summarize_files(&telem);
+            let (r, w) = receipt::summarize_files(&telem);
             (Some(r), Some(w))
         }
     };
@@ -440,51 +440,6 @@ fn drain_bounded(fd: RawFd, budget: u64, sink_path: &std::path::Path) -> Drain {
     out
 }
 
-fn summarize_syscalls(telem: &serde_json::Value) -> (Vec<String>, Vec<String>, u64) {
-    let mut allowed = BTreeSet::new();
-    let mut denied = BTreeSet::new();
-    let mut total = 0u64;
-    if let Some(arr) = telem.get("syscalls").and_then(|v| v.as_array()) {
-        total = arr.len() as u64;
-        for e in arr {
-            let nr = e.get("nr").and_then(|v| v.as_u64()).unwrap_or(9999) as u32;
-            let ok = e.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
-            let name = syscalls::name(nr).to_string();
-            if ok {
-                allowed.insert(name);
-            } else {
-                denied.insert(name);
-            }
-        }
-    }
-    (
-        allowed.into_iter().collect(),
-        denied.into_iter().collect(),
-        total,
-    )
-}
-
-fn summarize_files(telem: &serde_json::Value) -> (Vec<String>, Vec<String>) {
-    let mut read = BTreeSet::new();
-    let mut written = BTreeSet::new();
-    if let Some(arr) = telem.get("files").and_then(|v| v.as_array()) {
-        for e in arr {
-            let path = e.get("path").and_then(|v| v.as_str()).unwrap_or("?");
-            let write = e.get("write").and_then(|v| v.as_bool()).unwrap_or(false);
-            let ok = e.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
-            if !ok {
-                continue;
-            }
-            if write {
-                written.insert(path.to_string());
-            } else {
-                read.insert(path.to_string());
-            }
-        }
-    }
-    (read.into_iter().collect(), written.into_iter().collect())
-}
-
 fn signal_name(sig: i32) -> &'static str {
     match sig {
         1 => "SIGHUP",
@@ -574,43 +529,10 @@ mod tests {
 
 /// Append the sealed receipt to the local proof ledger
 /// (~/workspace/litebox-organelle-host/receipts/ledger.jsonl).
-/// Append-only JSONL; each entry hash-chains to the previous entry's
-/// digest (tamper-evident). The stderr "receipt digest:" line is the
-/// independent witness a verifier can check against this ledger.
+/// Implementation lives in receipt::append_ledger_at (shared with
+/// the command root); this wrapper only fixes the default path.
 fn append_ledger(receipt: &Receipt) -> Result<()> {
-    let dir = std::path::PathBuf::from(env!("HOME"))
-        .join("workspace/litebox-organelle-host/receipts");
-    std::fs::create_dir_all(&dir).context("create receipts dir")?;
-    let path = dir.join("ledger.jsonl");
-
-    // Read the previous entry's digest for chaining (best-effort: a
-    // missing/corrupt tail just starts a new chain segment, recorded).
-    let prev: Option<String> = std::fs::read_to_string(&path).ok().and_then(|s| {
-        s.lines()
-            .rev()
-            .find_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
-            .and_then(|v| v.get("digest").and_then(|d| d.as_str()).map(|d| d.to_string()))
-    });
-
-    let entry = serde_json::json!({
-        "v": 1,
-        "receipt_version": receipt.receipt_version,
-        "digest": receipt.receipt_digest,
-        "prev": prev,
-        "invocation_id": receipt.invocation_id,
-        "organelle_id": receipt.organelle_id,
-        "exit_status": receipt.exit_status,
-        "receipt": serde_json::to_value(receipt).unwrap_or(serde_json::Value::Null),
-    });
-    let mut line = serde_json::to_string(&entry).context("serialize ledger entry")?;
-    line.push('\n');
-
-    use std::io::Write;
-    let mut f = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&path)
-        .context("open ledger")?;
-    f.write_all(line.as_bytes()).context("append ledger")?;
-    Ok(())
+    let path = std::path::PathBuf::from(env!("HOME"))
+        .join("workspace/litebox-organelle-host/receipts/ledger.jsonl");
+    receipt::append_ledger_at(receipt, &path).map(|_| ()).map_err(|e| anyhow::anyhow!(e))
 }

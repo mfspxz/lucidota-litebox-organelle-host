@@ -210,6 +210,110 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
+
+/// Census summarizers (row 69): distinct allowed/denied syscall names
+/// + raw total, and distinct successfully-opened read/write paths,
+/// from a shim telemetry object `{syscalls:[{nr,ok}], files:[{path,
+/// write,ok}]}`. Moved here from main.rs so the command root and the
+/// run path share one implementation.
+pub fn summarize_syscalls(telem: &serde_json::Value) -> (Vec<String>, Vec<String>, u64) {
+    use std::collections::BTreeSet;
+    let mut allowed = BTreeSet::new();
+    let mut denied = BTreeSet::new();
+    let mut total = 0u64;
+    if let Some(arr) = telem.get("syscalls").and_then(|v| v.as_array()) {
+        total = arr.len() as u64;
+        for e in arr {
+            let nr = e.get("nr").and_then(|v| v.as_u64()).unwrap_or(9999) as u32;
+            let ok = e.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
+            let name = crate::syscalls::name(nr).to_string();
+            if ok { allowed.insert(name); } else { denied.insert(name); }
+        }
+    }
+    (allowed.into_iter().collect(), denied.into_iter().collect(), total)
+}
+
+pub fn summarize_files(telem: &serde_json::Value) -> (Vec<String>, Vec<String>) {
+    use std::collections::BTreeSet;
+    let mut read = BTreeSet::new();
+    let mut written = BTreeSet::new();
+    if let Some(arr) = telem.get("files").and_then(|v| v.as_array()) {
+        for e in arr {
+            let path = e.get("path").and_then(|v| v.as_str()).unwrap_or("?");
+            let write = e.get("write").and_then(|v| v.as_bool()).unwrap_or(false);
+            let ok = e.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
+            if !ok { continue; }
+            if write { written.insert(path.to_string()); } else { read.insert(path.to_string()); }
+        }
+    }
+    (read.into_iter().collect(), written.into_iter().collect())
+}
+
+/// Append a sealed receipt to a hash-chained JSONL ledger at `path`
+/// (append-only; entry prev = previous entry digest). Refuses an
+/// unsealed/invalid receipt. fsync before returning: a receipt the
+/// caller was told about survives SIGKILL of the host process.
+pub fn append_ledger_at(receipt: &Receipt, path: &std::path::Path) -> Result<String, String> {
+    if !receipt.verify_digest() {
+        return Err("refusing to append unsealed or census-inconsistent receipt".into());
+    }
+    if let Some(dir) = path.parent() {
+        if !dir.as_os_str().is_empty() {
+            std::fs::create_dir_all(dir).map_err(|e| format!("create ledger dir: {e}"))?;
+        }
+    }
+    let prev: Option<String> = std::fs::read_to_string(path).ok().and_then(|s| {
+        s.lines().rev().find_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+            .and_then(|v| v.get("digest").and_then(|d| d.as_str()).map(|d| d.to_string()))
+    });
+    let entry = serde_json::json!({
+        "v": 1,
+        "receipt_version": receipt.receipt_version,
+        "digest": receipt.receipt_digest,
+        "prev": prev,
+        "invocation_id": receipt.invocation_id,
+        "organelle_id": receipt.organelle_id,
+        "exit_status": receipt.exit_status,
+        "receipt": serde_json::to_value(receipt).unwrap_or(serde_json::Value::Null),
+    });
+    let mut line = serde_json::to_string(&entry).map_err(|e| e.to_string())?;
+    line.push('\n');
+    use std::io::Write;
+    let mut f = std::fs::OpenOptions::new().create(true).append(true).open(path)
+        .map_err(|e| format!("open ledger: {e}"))?;
+    f.write_all(line.as_bytes()).map_err(|e| format!("append ledger: {e}"))?;
+    f.sync_all().map_err(|e| format!("fsync ledger: {e}"))?;
+    Ok(receipt.receipt_digest.clone())
+}
+
+/// Verify a hash-chained receipt ledger: every entry's receipt
+/// digest recomputes, entry digest matches it, and prev links the
+/// previous entry (first entry prev must be null).
+pub fn verify_ledger_at(path: &std::path::Path) -> Result<usize, String> {
+    let text = std::fs::read_to_string(path).map_err(|e| format!("read ledger: {e}"))?;
+    let mut prev: Option<String> = None;
+    let mut count = 0usize;
+    for (i, line) in text.lines().filter(|l| !l.trim().is_empty()).enumerate() {
+        let entry: serde_json::Value =
+            serde_json::from_str(line).map_err(|e| format!("ledger line {}: {e}", i + 1))?;
+        let receipt: Receipt = serde_json::from_value(entry["receipt"].clone())
+            .map_err(|e| format!("ledger line {} receipt: {e}", i + 1))?;
+        if !receipt.verify_digest() {
+            return Err(format!("ledger line {}: receipt digest invalid", i + 1));
+        }
+        if entry["digest"].as_str() != Some(receipt.receipt_digest.as_str()) {
+            return Err(format!("ledger line {}: entry digest != receipt digest", i + 1));
+        }
+        let entry_prev = entry["prev"].as_str().map(|s| s.to_string());
+        if entry_prev != prev {
+            return Err(format!("ledger line {}: prev link broken", i + 1));
+        }
+        prev = Some(receipt.receipt_digest.clone());
+        count += 1;
+    }
+    Ok(count)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
